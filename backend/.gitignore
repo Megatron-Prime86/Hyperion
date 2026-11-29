@@ -4,3 +4,8 @@ __pycache__/
 *.pyc
 hyperion.db
 .data/
+
+# secrets: API keys live here, never commit them
+.env
+.env.*
+!.env.example

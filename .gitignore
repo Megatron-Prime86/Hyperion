@@ -1,0 +1,8 @@
+# secrets: API keys live in .env files, never commit them
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+*.pem
+*.key

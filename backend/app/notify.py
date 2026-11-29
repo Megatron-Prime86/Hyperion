@@ -18,7 +18,8 @@ def make_client() -> httpx.AsyncClient:  # tests replace this to inject a mock t
 
 
 def configured() -> dict[str, bool]:
-    return {"slack": bool(settings.slack_webhook_url), "email": bool(settings.smtp_host and settings.notify_email_to)}
+    return {"slack": bool(settings.slack_webhook_url), "email": bool(settings.smtp_host and settings.notify_email_to),
+            "telegram": bool(settings.telegram_bot_token and settings.telegram_chat_id), "discord": bool(settings.discord_webhook_url)}
 
 
 def _slack_escape(text: str) -> str:
@@ -36,6 +37,19 @@ def message(incident: Incident) -> tuple[str, str]:
 async def _slack(subject: str, body: str) -> None:
     async with make_client() as client:
         resp = await client.post(settings.slack_webhook_url, json={"text": _slack_escape(f"*{subject}*\n{body}")})
+    resp.raise_for_status()
+
+
+async def _discord(subject: str, body: str) -> None:
+    async with make_client() as client:  # allowed_mentions off: alert text must never ping @everyone
+        resp = await client.post(settings.discord_webhook_url, json={"content": f"**{subject}**\n{body}"[:1900], "allowed_mentions": {"parse": []}})
+    resp.raise_for_status()
+
+
+async def _telegram(subject: str, body: str) -> None:
+    async with make_client() as client:  # plain text (no parse_mode), so alert content cannot inject formatting
+        resp = await client.post(f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage",
+                                 json={"chat_id": settings.telegram_chat_id, "text": f"{subject}\n{body}"[:4000], "disable_web_page_preview": True})
     resp.raise_for_status()
 
 
@@ -57,7 +71,7 @@ async def notify_all(subject: str, body: str) -> dict[str, str]:
         if not enabled:
             continue
         try:
-            await (_slack(subject, body) if channel == "slack" else asyncio.to_thread(_send_email, subject, body))
+            await (asyncio.to_thread(_send_email, subject, body) if channel == "email" else {"slack": _slack, "discord": _discord, "telegram": _telegram}[channel](subject, body))
             results[channel] = "sent"
         except Exception as exc:
             results[channel] = f"failed: {type(exc).__name__}"

@@ -36,6 +36,24 @@ docker compose logs api | grep -i generated      # if you left secrets blank
 
 `POST /api/v1/auth/login` with `{"username","password"}`. Failed logins are throttled (5 per minute per user and IP). The analyst account exists only when `ANALYST_PASSWORD` is set. The audit log records the signed-in username.
 
+## Connecting real services
+
+The flow is always the same: **1.** put the key in `backend/.env` (the file is git-ignored; check `git status` shows no `.env` before every commit), **2.** restart the API, **3.** open **Integrations** in the dashboard and press **Test** (admin). Keys are never shown in the UI or returned by the API, only whether they are set.
+
+**AI triage.** OpenAI: create a key at platform.openai.com, then `LLM_PROVIDER=openai` and `OPENAI_API_KEY=...`. Anthropic: create a key at console.anthropic.com, then `LLM_PROVIDER=anthropic` and `ANTHROPIC_API_KEY=...`. Optional `LLM_MODEL` overrides the default. `LLM_MAX_CALLS_PER_HOUR` (default 200) caps spending: beyond it Hyperion scores with its built-in rules and says so. The alert text of each incident (titles, descriptions, IPs, users, hosts) is sent to the provider, so only enable this if that data may leave your environment. A provider set without its key silently falls back to rules; the Integrations page flags that as "key missing".
+
+**Threat intelligence** (indicators only: IPs, domains and file hashes are sent). `ABUSEIPDB_API_KEY` (free account), `VIRUSTOTAL_API_KEY` (free tier is about 4 lookups a minute and 500 a day; Hyperion caches results for 24 h, caps lookups per alert and backs off on 429), `OTX_API_KEY` (AlienVault OTX, Settings), `URLHAUS_API_KEY` (Auth-Key from abuse.ch). Verdict thresholds are heuristics.
+
+**Alert sources: pulled automatically** every few seconds to minutes by background collectors, with a saved cursor so nothing is imported twice (events are matched on source + id, so restarts and overlapping windows are safe). Failures are recorded on the Integrations page and retried with backoff. Run a single API process per database, or polls will be duplicated.
+- **Wazuh** (the indexer, not the manager API): `ELASTIC_URL=https://localhost:9200`, `ELASTIC_USERNAME=admin`, `ELASTIC_PASSWORD=...`, `ELASTIC_VERIFY_TLS=false` (self-signed lab certificate only), `ELASTIC_QUERY=rule.level:>=7` to skip noise. The first poll looks back `ELASTIC_LOOKBACK_MINUTES` (15). If Wazuh runs inside WSL, point `ELASTIC_URL` at an address your Windows host can reach.
+- **Elasticsearch / OpenSearch**: use `ELASTIC_API_KEY` (a read-only key limited to your alert index) instead of username/password. Wazuh and CloudTrail documents are mapped (`ELASTIC_ADAPTER=wazuh|cloudtrail`); other formats need `raw` with documents that already carry `title` and `severity`, or a new adapter (one function in `app/adapters.py`). Elastic Security alert documents are not mapped yet.
+- **AWS CloudTrail**: `pip install ".[aws]"`, create an IAM user whose only permission is `cloudtrail:LookupEvents`, then set `AWS_CLOUDTRAIL_ENABLED=true`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`. Management events only, up to ~15 minutes after they happen, and read-only calls (Describe, List, Get) are skipped.
+- **Any REST API** that returns JSON: `HTTP_COLLECTOR_URL`, `HTTP_COLLECTOR_HEADERS={"Authorization": "Bearer ..."}`, `HTTP_COLLECTOR_RECORDS_PATH=data.alerts`, `HTTP_COLLECTOR_ID_FIELD`, optional `HTTP_COLLECTOR_SINCE_PARAM`.
+
+**Being told about a serious incident.** One message per incident when it first reaches `NOTIFY_MIN_TIER` (default `critical`), plus the red on-screen banner. Channels: Slack (`SLACK_WEBHOOK_URL`, an incoming webhook), Discord (`DISCORD_WEBHOOK_URL`: channel settings, Integrations, Webhooks; mentions are disabled so alert text cannot ping `@everyone`), Telegram (`TELEGRAM_BOT_TOKEN` from @BotFather, `TELEGRAM_CHAT_ID`: message your bot, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` and read `chat.id`; never share that URL, it contains the token) and email (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `NOTIFY_EMAIL_TO`; for Gmail use an app password). **Send test notification** checks every configured channel.
+
+**Key hygiene.** Use read-only, least-privilege keys; rotate any key that was pasted into a chat, screenshot, issue or commit; never commit `.env`. Hyperion's own tests and the end-to-end check run against mocked responses and local fake servers, so real-service behaviour is verified only when you connect your keys.
+
 ## Real alert sources
 
 `POST /api/v1/alerts/ingest/{source}` (API key) normalises vendor formats: `wazuh` (one alert, a list, or `{"alerts":[...]}`) and `cloudtrail` (one record, a list, or `{"Records":[...]}`). Wazuh `rule.level` maps to severity and `rule.mitre` is used directly; hostile or malformed fields are ignored, not trusted. Add a source by writing one function in `app/adapters.py`.
@@ -59,7 +77,7 @@ Set any of `ABUSEIPDB_API_KEY`, `VIRUSTOTAL_API_KEY`, `OTX_API_KEY`, `URLHAUS_AP
 
 ## Dashboard and UI
 
-Pages: **Dashboard** (KPI cards that link to filtered queue views, incidents over time, open risk distribution, needs-attention list, top entities), **Queue**, **ATT&CK** (heatmap of techniques your incidents hit, `GET /api/v1/stats/mitre?days=`), **System & Audit**, and the incident page (risk gauge, attack-stage rail, AI triage beside risk factors, alert timeline with tactic tags).
+Pages: **Dashboard** (KPI cards that link to filtered queue views, incidents over time, open risk distribution, needs-attention list, top entities), **Queue**, **ATT&CK** (heatmap of techniques your incidents hit, `GET /api/v1/stats/mitre?days=`), **Integrations** (what is connected, with Test and Run now buttons), **System & Audit**, and the incident page (risk gauge, attack-stage rail, AI triage beside risk factors, alert timeline with tactic tags).
 
 - **Filters live in the URL**, so views can be bookmarked or shared: `/queue?status=active&tier=critical,high&assignee=me&sla=overdue&q=dc-01`. The header search box goes to `/queue?q=...`.
 - **Light and dark themes** with a toggle (saved in the browser, defaults to your system setting, no flash on load). Colours are tokens in `frontend/app/globals.css`; every text/background pair there was checked for WCAG AA contrast (4.5:1) in both themes.
@@ -122,3 +140,8 @@ GitHub Actions (`.github/workflows/ci.yml`) runs pytest and `pip-audit` for the 
 See `.env.example`. LLM: `LLM_PROVIDER=mock` (default) | `openai` | `anthropic` with the matching key; `LLM_MODEL` overrides the default. Invalid or failed LLM output falls back to deterministic scoring (`provider=fallback`). Async pipeline: `CELERY_TASK_ALWAYS_EAGER=false` plus `celery -A app.pipeline.celery_app worker`; if Redis is unreachable, ingest processes inline.
 
 The dashboard keeps its login token in `sessionStorage` (cleared when the tab closes). Put the API behind HTTPS before exposing it beyond localhost.
+
+## Troubleshooting
+
+- **`ConnectionRefusedError` at startup (asyncpg)**: `DATABASE_URL` points at PostgreSQL but none is running. Use `DATABASE_URL=sqlite+aiosqlite:///./hyperion.db` (the default in `.env.example`), and check there is only one `DATABASE_URL` line and no `DATABASE_URL` environment variable overriding it.
+- **A collector shows "error"**: the message on the Integrations page is the last failure (401 = wrong key, a TLS error = set `ELASTIC_VERIFY_TLS=false` for a self-signed lab certificate). Fix `.env`, restart, press **Run now**.
