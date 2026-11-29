@@ -11,6 +11,7 @@ const NAV = [
   { href: "/", label: "Dashboard", d: "M3 3h7v9H3zM14 3h7v5h-7zM14 12h7v9h-7zM3 16h7v5H3z" },
   { href: "/queue", label: "Queue", d: "M4 6h16M4 12h16M4 18h10" },
   { href: "/mitre", label: "ATT&CK", d: "M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h6v6h-6z" },
+  { href: "/integrations", label: "Integrations", d: "M9 2v6M15 2v6M7 8h10v4a5 5 0 0 1-10 0zM12 17v5" },
   { href: "/system", label: "System & Audit", d: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1" },
 ];
 const SUN = "M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zM12 1v2M12 21v2M1 12h2M21 12h2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M19.8 4.2l-1.4 1.4M5.6 18.4l-1.4 1.4";

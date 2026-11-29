@@ -1,5 +1,6 @@
 import hashlib
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -16,12 +17,13 @@ from app.auth import (
     Principal, check_throttle, current_user, ensure_secrets, make_token, record_failure, require_admin, require_api_key,
     seed_users, verify_password,
 )
-from app import events, feedback, intel, notify, workflow
+from app import collectors, events, feedback, intel, notify, workflow
+from app import triage as triage_mod
 from app.adapters import ADAPTERS, PACKS, load_pack, records
 from app.config import settings
 from app.db import SessionLocal, get_session, init_db, migrate
 from app.models import Alert, AuditLog, Enrichment, Incident, IncidentComment, PlaybookRun, TriageReport, User, aware, utcnow
-from app.pipeline import dispatch
+from app.ingest import store_alerts
 from app.schemas import (
     ActionIn, AlertIn, AlertOut, AssignIn, AuditOut, CommentIn, CommentOut, EnrichmentOut, PlaybookRunIn, PlaybookRunOut, UserOut, HealthOut, IncidentDetail, IncidentOut, IngestResult, LoginIn, ReplayResult, SimilarIncident, TokenOut, TriageReportOut,
 )
@@ -36,7 +38,12 @@ async def lifespan(_app: FastAPI):
     await (migrate() if settings.auto_migrate else init_db())
     async with SessionLocal() as session:
         await seed_users(session)
+    task = asyncio.create_task(collectors.loop()) if settings.collectors_enabled and any(c.configured() for c in collectors.COLLECTORS.values()) else None
     yield
+    if task:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 app = FastAPI(title="Hyperion", version="0.4.0", lifespan=lifespan)
@@ -74,41 +81,6 @@ def _parse(body: Any) -> list[AlertIn]:
     return alerts
 
 
-def _raw_of(alert: AlertIn) -> dict[str, Any]:
-    extra = dict(alert.model_extra or {})
-    extra.pop("alerts", None)
-    merged = {**extra, **alert.raw}
-    return merged
-
-
-def _fingerprint(alert: AlertIn) -> str:
-    parts = [alert.source, alert.title, alert.severity, alert.src_ip, alert.dst_ip, alert.user, alert.host, alert.domain, alert.file_hash]
-    return hashlib.sha256("|".join((p or "").strip().lower() for p in parts).encode()).hexdigest()
-
-
-def _row(alert: AlertIn) -> Alert:
-    when = aware(alert.event_time).astimezone(timezone.utc) if alert.event_time else datetime.now(timezone.utc)
-    return Alert(
-        fingerprint=_fingerprint(alert),
-        rule_key=feedback.rule_key(alert.source, alert.title),
-        last_seen=when,
-        external_id=alert.external_id,
-        source=alert.source,
-        title=alert.title,
-        description=alert.description,
-        severity=alert.severity,
-        status=alert.status or "new",
-        event_time=when,
-        src_ip=alert.src_ip,
-        dst_ip=alert.dst_ip,
-        user_name=alert.user,
-        host=alert.host,
-        domain=alert.domain,
-        file_hash=alert.file_hash,
-        raw=_raw_of(alert),
-    )
-
-
 def _out(row: Alert) -> AlertOut:
     return AlertOut(
         id=row.id,
@@ -132,48 +104,6 @@ def _out(row: Alert) -> AlertOut:
     )
 
 
-async def _store(session: AsyncSession, alerts: list[AlertIn], action: str, actor: str, dedup: bool = True) -> tuple[list[Alert], int]:
-    """Persist alerts, folding repeats (same fingerprint within the dedup window) into dup_count."""
-    window = timedelta(minutes=settings.dedup_window_minutes)
-    rows: dict[uuid.UUID, Alert] = {}
-    fresh: list[Alert] = []
-    folded = 0
-    for alert in alerts:
-        row = _row(alert)
-        existing = None
-        if dedup:
-            existing = await session.scalar(
-                select(Alert)
-                .where(Alert.fingerprint == row.fingerprint, Alert.last_seen >= row.event_time - window,
-                       Alert.last_seen <= row.event_time + window)
-                .order_by(Alert.last_seen.desc())
-                .limit(1)
-            )
-        if existing:
-            existing.dup_count += 1
-            existing.last_seen = max(aware(existing.last_seen), row.event_time)
-            rows[existing.id] = existing
-            folded += 1
-        else:
-            session.add(row)
-            await session.flush()
-            rows[row.id] = row
-            fresh.append(row)
-    session.add(
-        AuditLog(
-            actor=actor, action=action, target_type="alert", target_id=None,
-            note=f"Stored {len(fresh)} new alert(s), folded {folded} duplicate(s)",
-            detail={"ids": [str(r.id) for r in fresh]}, created_at=utcnow(),
-        )
-    )
-    await session.commit()
-    if fresh:
-        await dispatch(session, [r.id for r in fresh])
-    for row in rows.values():
-        await session.refresh(row)
-    return list(rows.values()), folded
-
-
 @app.get("/api/v1/health", response_model=HealthOut)
 async def health() -> HealthOut:
     return HealthOut(
@@ -190,8 +120,8 @@ async def _ingest(request: Request, session: AsyncSession, source: str | None) -
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Invalid JSON") from exc
     alerts = _parse(records(source, body) if source else body)
-    rows, folded = await _store(session, alerts, action=f"alert.ingest.{source or 'generic'}", actor="api-key")
-    return IngestResult(accepted=len(alerts), duplicates=folded, alerts=[_out(row) for row in rows])
+    rows, folded, skipped = await store_alerts(session, alerts, action=f"alert.ingest.{source or 'generic'}", actor="api-key")
+    return IngestResult(accepted=len(alerts), duplicates=folded + skipped, alerts=[_out(row) for row in rows])
 
 
 @app.post("/api/v1/alerts/ingest", response_model=IngestResult)
@@ -218,7 +148,7 @@ async def replay(
         raise HTTPException(status_code=404, detail=f"Unknown pack. Available: builtin, {', '.join(PACKS)}")
     payloads = replay_alerts() if pack == "builtin" else load_pack(pack)
     alerts = _parse(payloads)
-    rows, _ = await _store(session, alerts, action="simulator.replay", actor=admin.username, dedup=False)
+    rows, _, _ = await store_alerts(session, alerts, action="simulator.replay", actor=admin.username, dedup=False)
     scenarios: dict[str, int] = {}
     for payload in payloads:
         name = str(payload.get("scenario") or "unspecified")
@@ -421,3 +351,39 @@ async def mitre_stats(days: int = Query(30, ge=1, le=365), _: Principal = Depend
     out = [{"id": a["id"], "name": a["name"], "tactic": a["tactic"], "alerts": a["alerts"], "incidents": len(a["ids"]),
             "incident_ids": [str(i) for i in sorted(a["ids"], key=str)[:5]]} for a in agg.values()]
     return sorted(out, key=lambda a: (-a["incidents"], a["id"]))
+
+
+# ---------------- live integrations ----------------
+@app.get("/api/v1/integrations")
+async def integrations(_: Principal = Depends(current_user), session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    """What is connected, healthy or missing. Never returns secrets, only whether they are set."""
+    mode, wanted = settings.llm_mode, (settings.llm_provider or "mock").lower()
+    return {
+        "ai": {"provider": mode, "requested": wanted, "live": mode != "mock", "model": (settings.llm_model or triage_mod.DEFAULT_MODELS.get(mode)) if mode != "mock" else None,
+               "key_missing": wanted in ("openai", "anthropic") and mode == "mock", **triage_mod.llm_usage()},
+        "threat_intel": await intel.status(session),
+        "collectors": await collectors.status(),
+        "notifications": {"channels": notify.configured(), "min_tier": settings.notify_min_tier},
+    }
+
+
+@app.post("/api/v1/integrations/ai/test")
+async def test_ai(_: Principal = Depends(require_admin)) -> dict[str, Any]:
+    return await triage_mod.llm_self_test()
+
+
+@app.post("/api/v1/integrations/intel/{provider}/test")
+async def test_intel(provider: str, _: Principal = Depends(require_admin)) -> dict[str, Any]:
+    if provider not in intel.ENV_KEYS:
+        raise HTTPException(status_code=404, detail=f"Unknown provider. Available: {', '.join(intel.ENV_KEYS)}")
+    return await intel.test_provider(provider)
+
+
+@app.post("/api/v1/integrations/collectors/{name}/run")
+async def run_collector_now(name: str, _: Principal = Depends(require_admin)) -> dict[str, Any]:
+    spec = collectors.COLLECTORS.get(name)
+    if spec is None:
+        raise HTTPException(status_code=404, detail=f"Unknown collector. Available: {', '.join(collectors.COLLECTORS)}")
+    if not spec.configured():
+        raise HTTPException(status_code=400, detail=f"Not configured. {spec.hint}")
+    return await collectors.run_collector(name)

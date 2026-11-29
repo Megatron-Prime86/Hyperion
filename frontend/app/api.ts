@@ -101,6 +101,18 @@ export async function download(path: string, fallbackName: string) {
   URL.revokeObjectURL(url);
 }
 
+export type CollectorInfo = {
+  name: string; label: string; configured: boolean; interval_seconds: number; hint: string; last_run_at: string | null;
+  last_ok_at: string | null; last_error: string | null; failures: number; runs: number; alerts_ingested: number;
+};
+export type Integrations = {
+  ai: { provider: string; requested: string; live: boolean; model: string | null; key_missing: boolean; calls_last_hour: number; limit_per_hour: number };
+  threat_intel: IntelSource[];
+  collectors: CollectorInfo[];
+  notifications: { channels: Record<string, boolean>; min_tier: string };
+};
+export type TestResult = { ok?: boolean; message?: string; error?: string | null; fetched?: number; new?: number; duplicates?: number; invalid?: number; results?: Record<string, string>; configured?: Record<string, boolean> };
+
 export const CLOSED = ["resolved", "false_positive"];
 export const TIERS = ["critical", "high", "medium", "low"] as const;
 export const TACTICS = ["Initial Access", "Execution", "Persistence", "Privilege Escalation", "Defense Evasion", "Credential Access",

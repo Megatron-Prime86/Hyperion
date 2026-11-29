@@ -181,6 +181,26 @@ async def lookup_intel(session: AsyncSession, iocs: dict[str, list[str]], ip_cla
     return {"hits": hits, "worst": worst, "live_lookups": live, "cache_hits": cached}
 
 
+ENV_KEYS = {"abuseipdb": "ABUSEIPDB_API_KEY", "virustotal": "VIRUSTOTAL_API_KEY", "otx": "OTX_API_KEY", "urlhaus": "URLHAUS_API_KEY"}
+
+
+async def test_provider(name: str) -> dict[str, Any]:
+    """One harmless live lookup (8.8.8.8 or example.com), bypassing the cache, to prove the key works."""
+    prov = next(p for p in PROVIDERS if p.name == name)
+    if not prov.key():
+        return {"ok": False, "message": f"No API key configured. Set {ENV_KEYS[name]} in backend/.env and restart."}
+    kind, indicator = ("ip", "8.8.8.8") if "ip" in prov.kinds else ("domain", "example.com")
+    async with make_client() as client:
+        verdict, _tags, exc = await _fetch(client, prov, kind, indicator)
+    if exc is None:
+        return {"ok": True, "verdict": verdict, "message": f"Connected. Looked up {indicator}: {verdict}."}
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        hint = {401: "the API key was rejected", 403: "the key was rejected or its quota is used up", 429: "rate limited, try again later"}.get(code, "the service returned an error")
+        return {"ok": False, "message": f"HTTP {code}: {hint}."}
+    return {"ok": False, "message": f"{type(exc).__name__}: could not reach the service."}
+
+
 async def status(session: AsyncSession) -> list[dict[str, Any]]:
     health = {h.source: h for h in await session.scalars(select(IntelHealth))}
     counts = dict((await session.execute(select(IntelCache.source, func.count()).group_by(IntelCache.source))).all())

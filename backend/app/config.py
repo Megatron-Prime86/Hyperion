@@ -23,6 +23,40 @@ class Settings(BaseSettings):
     intel_max_lookups: int = 8  # live indicators looked up per alert (quota guard)
     llm_timeout_seconds: float = 30.0
     dedup_window_minutes: int = 60
+    # AI cost guard: calls beyond this per rolling hour use rule-based scoring instead
+    llm_max_calls_per_hour: int = 200
+    # Alert collectors (pull alerts from real systems on a schedule)
+    collectors_enabled: bool = True
+    elastic_url: str = ""  # Elasticsearch, OpenSearch or the Wazuh indexer, e.g. https://localhost:9200
+    elastic_index: str = "wazuh-alerts-*"
+    elastic_api_key: str = ""
+    elastic_username: str = ""
+    elastic_password: str = ""
+    elastic_verify_tls: bool = True
+    elastic_query: str = "*"  # Lucene query, e.g. rule.level:>=7
+    elastic_time_field: str = "@timestamp"
+    elastic_adapter: str = "wazuh"  # wazuh | cloudtrail | raw
+    elastic_poll_seconds: int = 30
+    elastic_batch: int = 200
+    elastic_lookback_minutes: int = 15
+    http_collector_url: str = ""  # any REST endpoint returning JSON
+    http_collector_headers: str = ""  # JSON object, e.g. {"Authorization": "Bearer ..."}
+    http_collector_records_path: str = ""  # dotted path to the list, e.g. data.alerts
+    http_collector_id_field: str = "id"
+    http_collector_since_param: str = ""  # query parameter that receives the last-poll timestamp
+    http_collector_adapter: str = "raw"  # raw | wazuh | cloudtrail
+    http_collector_poll_seconds: int = 60
+    aws_cloudtrail_enabled: bool = False
+    aws_access_key_id: str = ""
+    aws_secret_access_key: str = ""
+    aws_session_token: str = ""
+    aws_region: str = "us-east-1"
+    aws_poll_seconds: int = 120
+    aws_lookback_minutes: int = 60
+    # More notification channels
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    discord_webhook_url: str = ""
     # SLA targets in minutes per risk tier ("tier=minutes,...")
     sla_ack_minutes: str = "critical=15,high=60,medium=240,low=1440"
     sla_resolve_minutes: str = "critical=240,high=480,medium=1440,low=4320"

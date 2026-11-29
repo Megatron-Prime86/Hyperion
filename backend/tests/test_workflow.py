@@ -208,7 +208,7 @@ async def test_notifications_slack_and_email(client, monkeypatch):
 
 
 async def test_notification_test_endpoint_is_admin_only(client, monkeypatch):
-    assert (await client.post("/api/v1/notifications/test")).json() == {"configured": {"slack": False, "email": False}, "results": {}}
+    assert (await client.post("/api/v1/notifications/test")).json() == {"configured": {"slack": False, "email": False, "telegram": False, "discord": False}, "results": {}}
     async with _analyst() as analyst:
         assert (await analyst.post("/api/v1/notifications/test")).status_code == 403
 

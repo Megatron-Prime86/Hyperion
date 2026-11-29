@@ -23,6 +23,9 @@ dev = [
   "pytest==9.2.0",
   "pytest-asyncio==1.5.0",
 ]
+aws = [
+  "boto3==1.44.13",
+]
 
 [build-system]
 requires = ["hatchling"]

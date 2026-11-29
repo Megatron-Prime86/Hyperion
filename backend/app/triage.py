@@ -2,6 +2,8 @@
 import json
 import re
 import secrets
+import time
+from collections import deque
 from typing import Any
 
 import httpx
@@ -178,6 +180,40 @@ async def _call_llm(system: str, prompt: str) -> str:
         return "".join(b.get("text", "") for b in r.json()["content"])
 
 
+_calls: deque[float] = deque()  # monotonic timestamps of LLM calls in the last hour
+
+
+def llm_usage() -> dict[str, int]:
+    cutoff = time.monotonic() - 3600
+    while _calls and _calls[0] < cutoff:
+        _calls.popleft()
+    return {"calls_last_hour": len(_calls), "limit_per_hour": settings.llm_max_calls_per_hour}
+
+
+async def llm_self_test() -> dict[str, Any]:
+    """One tiny real call so the dashboard can show whether the AI connection works (and why not)."""
+    mode = settings.llm_mode
+    if mode == "mock":
+        wanted = (settings.llm_provider or "mock").lower()
+        if wanted in ("openai", "anthropic"):  # configured provider but the key is missing: llm_mode silently falls back to mock
+            return {"ok": False, "provider": "mock", "message": f"LLM_PROVIDER={wanted} but {wanted.upper()}_API_KEY is empty, so Hyperion is using rule-based scoring. Add the key to backend/.env and restart."}
+        return {"ok": False, "provider": "mock", "message": "LLM_PROVIDER is 'mock'. Set LLM_PROVIDER=openai or anthropic plus the matching API key in backend/.env and restart."}
+    ctx = {"entity": "host=selftest", "severity": "low", "alert_count": 1, "intel_hits": [], "tactics": [], "techniques": [], "assets": [],
+           "alerts": [{"title": "Scheduled backup job succeeded", "description": "Connection self-test", "severity": "low"}]}
+    started = time.monotonic()
+    try:
+        prompt, _ = wrap_untrusted(ctx)
+        result = parse_llm_json(await _call_llm(SYSTEM_PROMPT, prompt))
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        hint = {401: "the API key was rejected", 403: "the key lacks access to this model", 404: "model or endpoint not found; check LLM_MODEL", 429: "rate limited or out of credit"}.get(code, "provider returned an error")
+        return {"ok": False, "provider": mode, "model": settings.llm_model or DEFAULT_MODELS[mode], "message": f"HTTP {code}: {hint}"}
+    except (httpx.HTTPError, ValidationError, ValueError, KeyError, IndexError) as exc:
+        return {"ok": False, "provider": mode, "model": settings.llm_model or DEFAULT_MODELS[mode], "message": f"{type(exc).__name__}: could not get a valid triage JSON back"}
+    return {"ok": True, "provider": mode, "model": settings.llm_model or DEFAULT_MODELS[mode], "latency_s": round(time.monotonic() - started, 2),
+            "message": f"Connected. Sample triage returned risk {result.risk_score} ({result.triage_verdict})."}
+
+
 def parse_llm_json(text: str) -> TriageResult:
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
@@ -192,6 +228,9 @@ async def triage(ctx: dict[str, Any]) -> tuple[TriageResult, str, str | None]:
     if mode == "mock":
         return apply_feedback(base, ctx), "mock", None
     model = settings.llm_model or DEFAULT_MODELS[mode]
+    if llm_usage()["calls_last_hour"] >= settings.llm_max_calls_per_hour:  # cost guard
+        return apply_feedback(base, ctx), "fallback", model
+    _calls.append(time.monotonic())
     try:
         prompt, _ = wrap_untrusted(ctx)
         result = parse_llm_json(await _call_llm(SYSTEM_PROMPT, prompt))
